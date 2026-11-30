@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 backend/private_data/id_documents/
+backend/app/public_data/property_images/
+.next/

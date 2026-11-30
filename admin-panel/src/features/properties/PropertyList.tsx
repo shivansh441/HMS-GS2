@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AxiosError } from 'axios';
-import { Building2, CheckCircle, Globe, Pencil, Plus, Save, Trash2, X } from 'lucide-react';
+import { Building2, CheckCircle, Globe, ImagePlus, Pencil, Plus, Save, Trash2, X } from 'lucide-react';
 import { useAuth } from '../../lib/auth-context';
 import { apiClient } from '../../lib/api';
 import { Property } from '../../types';
@@ -13,6 +13,8 @@ const propertyTypes = ['HOTEL', 'HOSTEL_BOYS', 'HOSTEL_GIRLS', 'HOSTEL_COED', 'C
 const propertyStatuses = ['ACTIVE', 'INACTIVE', 'MAINTENANCE', 'CLOSED'];
 const hostelTypes = ['HOSTEL_BOYS', 'HOSTEL_GIRLS', 'HOSTEL_COED'];
 const bedLevelPropertyTypes = [...hostelTypes, 'CO_LIVING'];
+const roomImageTypes = ['SINGLE', 'DOUBLE', 'TRIPLE', 'QUAD', 'DORMITORY'];
+const roomImageCategories = ['CLASSIC', 'DELUXE', 'EXECUTIVE', 'DORMITORY'];
 const feeTypes = [
   { value: 'UNIT_FEE', name: 'Hostel Rent' },
   { value: 'MESS_FEE', name: 'Mess Fee' },
@@ -48,6 +50,7 @@ interface FeeForm {
 
 interface PropertyDetails extends Property {
   address: string;
+  description: string;
   city: string;
   state: string;
   pincode: string;
@@ -57,8 +60,35 @@ interface PropertyDetails extends Property {
   feeConfigs: PropertyFee[];
 }
 
+type PropertyImageScope = 'PROPERTY' | 'ROOM_TYPE' | 'ROOM_CATEGORY';
+
+const getPropertyImageScopes = (propertyType: string): PropertyImageScope[] => {
+  if (propertyType === 'HOTEL') return ['PROPERTY', 'ROOM_CATEGORY'];
+  if (bedLevelPropertyTypes.includes(propertyType)) return ['PROPERTY', 'ROOM_TYPE'];
+  return ['PROPERTY'];
+};
+
+interface PropertyImage {
+  id: string;
+  scope: PropertyImageScope;
+  scopeValue: string | null;
+  imageUrl: string;
+  contentType: string;
+  fileName: string;
+  createdAt: string;
+}
+
+interface PendingPropertyImage {
+  id: string;
+  file: File;
+  previewUrl: string;
+  scope: PropertyImageScope;
+  scopeValue: string | null;
+}
+
 interface PropertyForm {
   name: string;
+  description: string;
   type: string;
   hasMessFacility: boolean;
   status: string;
@@ -76,6 +106,7 @@ interface PropertyForm {
 
 const emptyForm: PropertyForm = {
   name: '',
+  description: '',
   type: 'HOTEL',
   hasMessFacility: false,
   status: 'ACTIVE',
@@ -130,6 +161,7 @@ function getErrorMessage(error: unknown): string {
 function formFromDetails(property: PropertyDetails): PropertyForm {
   return {
     name: property.name,
+    description: property.description || '',
     type: property.type,
     hasMessFacility: property.hasMessFacility,
     status: property.status,
@@ -144,6 +176,11 @@ function formFromDetails(property: PropertyDetails): PropertyForm {
     currency: property.currency,
     timezone: property.timezone,
   };
+}
+
+function getPropertyImageSource(imageUrl: string) {
+  const baseUrl = apiClient.defaults.baseURL || '';
+  return /^https?:\/\//i.test(baseUrl) ? new URL(imageUrl, baseUrl).toString() : imageUrl;
 }
 
 export const PropertyList: React.FC = () => {
@@ -166,6 +203,23 @@ export const PropertyList: React.FC = () => {
   const [propertyToDelete, setPropertyToDelete] = useState<Property | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+  const [propertyImages, setPropertyImages] = useState<PropertyImage[]>([]);
+  const [pendingImages, setPendingImages] = useState<PendingPropertyImage[]>([]);
+  const [imageScope, setImageScope] = useState<PropertyImageScope>('PROPERTY');
+  const [imageScopeValue, setImageScopeValue] = useState('');
+  const pendingImagesRef = useRef(pendingImages);
+  const availableImageScopes = getPropertyImageScopes(form.type);
+  const hasInvalidPendingImageScopes = pendingImages.some(
+    (image) => !availableImageScopes.includes(image.scope),
+  );
+
+  useEffect(() => {
+    pendingImagesRef.current = pendingImages;
+  }, [pendingImages]);
+
+  useEffect(() => () => {
+    pendingImagesRef.current.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+  }, []);
 
   const deleteProperty = async (property: Property) => {
     setDeletingPropertyId(property.id);
@@ -188,11 +242,14 @@ export const PropertyList: React.FC = () => {
     if (!editingId) return () => { active = false; };
 
     setIsLoadingDetails(true);
-    apiClient
-      .get<PropertyDetails>(`/admin/properties/${editingId}?include_unit_matrix=false`)
-      .then(({ data }) => {
+    Promise.all([
+      apiClient.get<PropertyDetails>(`/admin/properties/${editingId}?include_unit_matrix=false`),
+      apiClient.get<PropertyImage[]>(`/admin/properties/${editingId}/images`),
+    ])
+      .then(([{ data }, imageResponse]) => {
         if (active) {
           setForm(formFromDetails(data));
+          setPropertyImages(imageResponse.data);
           setFeeConfigs(sortFeesHostelRentFirst(data.feeConfigs || []));
           setDirtyFeeTypes(new Set());
           setInventoryCounts({
@@ -214,9 +271,74 @@ export const PropertyList: React.FC = () => {
     };
   }, [editingId]);
 
+  const clearPendingImages = () => {
+    pendingImagesRef.current.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+    pendingImagesRef.current = [];
+    setPendingImages([]);
+  };
+
+  const stageImageFiles = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.currentTarget.files || []);
+    const stagedImages = files.map((file): PendingPropertyImage => ({
+      id: `${Date.now()}-${Math.random()}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      scope: imageScope,
+      scopeValue: imageScope === 'PROPERTY' ? null : imageScopeValue || null,
+    }));
+    setPendingImages((current) => [...current, ...stagedImages]);
+    event.currentTarget.value = '';
+  };
+
+  const removePendingImage = (imageId: string) => {
+    const image = pendingImages.find((item) => item.id === imageId);
+    if (image) URL.revokeObjectURL(image.previewUrl);
+    pendingImagesRef.current = pendingImagesRef.current.filter((item) => item.id !== imageId);
+    setPendingImages((current) => current.filter((item) => item.id !== imageId));
+  };
+
+  const uploadPendingImages = async (propertyId: string) => {
+    for (const pendingImage of pendingImages) {
+      const body = new FormData();
+      body.append('imageScope', pendingImage.scope);
+      if (pendingImage.scopeValue) body.append('scopeValue', pendingImage.scopeValue);
+      body.append('file', pendingImage.file);
+      const { data } = await apiClient.post<PropertyImage>(
+        `/admin/properties/${encodeURIComponent(propertyId)}/images`,
+        body,
+      );
+      setPropertyImages((current) => [...current, data]);
+      URL.revokeObjectURL(pendingImage.previewUrl);
+      pendingImagesRef.current = pendingImagesRef.current.filter((item) => item.id !== pendingImage.id);
+      setPendingImages((current) => current.filter((item) => item.id !== pendingImage.id));
+    }
+  };
+
+  const deletePropertyImage = async (image: PropertyImage) => {
+    if (!editingId || !window.confirm(`Delete "${image.fileName}" from this property?`)) return;
+    setIsSaving(true);
+    setErrorMessage('');
+    setSuccessMessage('');
+    try {
+      await apiClient.delete(
+        `/admin/properties/${encodeURIComponent(editingId)}/images/${encodeURIComponent(image.id)}`,
+      );
+      setPropertyImages((current) => current.filter((item) => item.id !== image.id));
+      setSuccessMessage('Property image deleted.');
+    } catch (error: unknown) {
+      setErrorMessage(getErrorMessage(error));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const startCreate = () => {
     setEditorMode('create');
     setEditingId(null);
+    setImageScope('PROPERTY');
+    setImageScopeValue('');
+    setPropertyImages([]);
+    clearPendingImages();
     setForm(emptyForm);
     setFeeConfigs([]);
     setDirtyFeeTypes(new Set());
@@ -229,6 +351,10 @@ export const PropertyList: React.FC = () => {
   const startEdit = (propertyId: string) => {
     setEditorMode('view');
     setEditingId(propertyId);
+    setImageScope('PROPERTY');
+    setImageScopeValue('');
+    setPropertyImages([]);
+    clearPendingImages();
     setNewFees([]);
     setErrorMessage('');
     setSuccessMessage('');
@@ -237,6 +363,10 @@ export const PropertyList: React.FC = () => {
   const closeEditor = () => {
     setEditorMode(null);
     setEditingId(null);
+    setImageScope('PROPERTY');
+    setImageScopeValue('');
+    setPropertyImages([]);
+    clearPendingImages();
     setNewFees([]);
     setErrorMessage('');
     setSuccessMessage('');
@@ -258,11 +388,16 @@ export const PropertyList: React.FC = () => {
 
   const saveProperty = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (hasInvalidPendingImageScopes) {
+      setErrorMessage('Remove pending room images that do not match the selected property type.');
+      return;
+    }
     setIsSaving(true);
     setErrorMessage('');
     setSuccessMessage('');
     const payload = {
       name: form.name,
+      description: form.description.trim(),
       type: form.type,
       hasMessFacility: form.hasMessFacility,
       status: form.status,
@@ -280,6 +415,7 @@ export const PropertyList: React.FC = () => {
         .map((facility) => facility.trim())
         .filter(Boolean),
     };
+    let newlyCreatedPropertyId: string | null = null;
 
     try {
       if (editingId) {
@@ -297,7 +433,7 @@ export const PropertyList: React.FC = () => {
               name: fee.name.trim(),
               amount: hasFlatAmount(fee.feeType) ? fee.amount : '0',
               isMandatory: true,
-              isActive: true,
+              isActive: 'isActive' in fee ? fee.isActive : true,
               pricingBasis: isAssignmentFee(fee.feeType)
                 ? 'ASSIGNMENT'
                 : isMeteredFee(fee.feeType)
@@ -323,6 +459,7 @@ export const PropertyList: React.FC = () => {
           }
           setDirtyFeeTypes(new Set());
         }
+        await uploadPendingImages(editingId);
         setSuccessMessage('Property and fee configuration updated successfully.');
         setEditorMode('view');
         setNewFees([]);
@@ -332,8 +469,7 @@ export const PropertyList: React.FC = () => {
           '/admin/properties',
           payload,
         );
-        setEditingId(createdProperty.id);
-        setEditorMode('edit');
+        newlyCreatedPropertyId = createdProperty.id;
         if (hostelTypes.includes(form.type)) {
           for (const fee of newFees) {
             if (!fee.feeType) continue;
@@ -358,6 +494,9 @@ export const PropertyList: React.FC = () => {
             });
           }
         }
+        await uploadPendingImages(createdProperty.id);
+        setEditingId(createdProperty.id);
+        setEditorMode('edit');
         setSuccessMessage('Property created successfully.');
         setNewFees([]);
       }
@@ -368,6 +507,11 @@ export const PropertyList: React.FC = () => {
         setForm(emptyForm);
       }
     } catch (error: unknown) {
+      if (newlyCreatedPropertyId) {
+        setEditingId(newlyCreatedPropertyId);
+        setEditorMode('edit');
+        await refreshProfile();
+      }
       setErrorMessage(getErrorMessage(error));
     } finally {
       setIsSaving(false);
@@ -583,6 +727,8 @@ export const PropertyList: React.FC = () => {
                     <span>Type <span className="text-red-600" aria-hidden="true">*</span></span>
                     <select required disabled={editorMode === 'view' || isSaving} className={userInputClass} value={form.type} onChange={(e) => {
                       updateField('type', e.target.value);
+                      setImageScope('PROPERTY');
+                      setImageScopeValue('');
                       if (!hostelTypes.includes(e.target.value)) updateField('hasMessFacility', false);
                     }}>
                       {propertyTypes.map((type) => <option key={type} value={type}>{type.replaceAll('_', ' ')}</option>)}
@@ -593,6 +739,18 @@ export const PropertyList: React.FC = () => {
                     <input required type="number" min={0} max={100} disabled={editorMode === 'view' || isSaving} className={userInputClass} value={form.floors} onChange={(e) => updateField('floors', Number(e.target.value))} />
                   </label>
                 </div>
+                <label className={`${userLabelClass} col-span-full`}>
+                  <span>About this property</span>
+                  <textarea
+                    maxLength={2000}
+                    rows={4}
+                    disabled={editorMode === 'view' || isSaving}
+                    className={userInputClass}
+                    value={form.description}
+                    onChange={(e) => updateField('description', e.target.value)}
+                    placeholder="Write a short public description..."
+                  />
+                </label>
                 <label className={`${userLabelClass} col-span-full`}>
                   <span>Address <span className="text-red-600" aria-hidden="true">*</span></span>
                   <input required maxLength={255} disabled={editorMode === 'view' || isSaving} className={userInputClass} value={form.address} onChange={(e) => updateField('address', e.target.value)} />
@@ -641,6 +799,155 @@ export const PropertyList: React.FC = () => {
                     <input disabled={editorMode === 'view' || isSaving} className={userInputClass} value={form.facilities} onChange={(e) => updateField('facilities', e.target.value)} />
                   </label>
                 </div>
+              </fieldset>
+              <fieldset className={`w-full ${userSectionClass} md:col-span-2 lg:col-span-3`}>
+                <legend className="col-span-full mb-1 flex items-center gap-2 text-base font-semibold text-slate-900 dark:text-white">
+                  <ImagePlus className="h-4 w-4" /> Property and room images
+                </legend>
+                <p className="col-span-full text-xs text-slate-500 dark:text-slate-400">
+                  Images are shown on the public website. Select photos to preview them before uploading.
+                  JPEG, PNG, and WebP files up to 8 MB are supported.
+                </p>
+                <label className={userLabelClass}>
+                  Image group
+                  <select
+                    disabled={editorMode === 'view' || isSaving}
+                    value={imageScope}
+                    onChange={(event) => {
+                      const scope = event.target.value as PropertyImageScope;
+                      setImageScope(scope);
+                      setImageScopeValue(
+                        scope === 'ROOM_TYPE'
+                          ? roomImageTypes[0]
+                          : scope === 'ROOM_CATEGORY'
+                            ? roomImageCategories[0]
+                            : '',
+                      );
+                    }}
+                    className={inputClass}
+                  >
+                    {availableImageScopes.map((scope) => (
+                      <option key={scope} value={scope}>
+                        {scope === 'PROPERTY'
+                          ? 'Property photos'
+                          : scope === 'ROOM_TYPE'
+                            ? 'Room type photos'
+                            : 'Room category photos'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {imageScope !== 'PROPERTY' && (
+                  <label className={userLabelClass}>
+                    {imageScope === 'ROOM_TYPE' ? 'Room type' : 'Room category'}
+                    <select
+                      disabled={editorMode === 'view' || isSaving}
+                      required
+                      value={imageScopeValue}
+                      onChange={(event) => setImageScopeValue(event.target.value)}
+                      className={inputClass}
+                    >
+                      {(imageScope === 'ROOM_TYPE' ? roomImageTypes : roomImageCategories).map((value) => (
+                        <option key={value} value={value}>
+                          {value === 'DORMITORY' ? 'Dormitory (DOM)' : value.replaceAll('_', ' ')}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className={userLabelClass}>
+                  Choose images
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    disabled={editorMode === 'view' || isSaving}
+                    onChange={stageImageFiles}
+                    className={`${userInputClass} file:mr-3 file:border-0 file:bg-slate-200 file:px-3 file:py-1.5 dark:file:bg-slate-700`}
+                  />
+                </label>
+                {editorMode === 'create' && pendingImages.length > 0 && (
+                  <p className="col-span-full text-xs font-medium text-amber-700 dark:text-amber-300">
+                    These previews will upload when you create the property.
+                  </p>
+                )}
+                {hasInvalidPendingImageScopes && (
+                  <p role="alert" className="col-span-full text-xs font-medium text-red-700 dark:text-red-300">
+                    Remove room-image previews that do not match this property type before saving.
+                  </p>
+                )}
+                {pendingImages.length > 0 && (
+                  <div className="col-span-full grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                    {pendingImages.map((image) => (
+                      <article key={image.id} className="overflow-hidden border border-blue-300 bg-white dark:border-blue-800 dark:bg-slate-900">
+                        <img src={image.previewUrl} alt={`Preview ${image.file.name}`} className="h-32 w-full object-cover" />
+                        <div className="space-y-1 p-2 text-[11px]">
+                          <p className="truncate font-semibold">{image.file.name}</p>
+                          <p className="text-slate-500">
+                            {image.scope === 'PROPERTY' ? 'Property' : `${image.scope === 'ROOM_TYPE' ? 'Type' : 'Category'}: ${image.scopeValue}`}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => removePendingImage(image.id)}
+                            className="font-bold text-red-700 dark:text-red-300"
+                          >
+                            Remove preview
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+                {editingId && editorMode === 'edit' && pendingImages.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isSaving || hasInvalidPendingImageScopes}
+                    onClick={async () => {
+                      setIsSaving(true);
+                      setErrorMessage('');
+                      setSuccessMessage('');
+                      try {
+                        await uploadPendingImages(editingId);
+                        setSuccessMessage('Property images uploaded.');
+                      } catch (error: unknown) {
+                        setErrorMessage(getErrorMessage(error));
+                      } finally {
+                        setIsSaving(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-2 bg-blue-700 px-3 py-2 text-xs font-bold uppercase text-white disabled:opacity-50"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" /> Upload selected images
+                  </button>
+                )}
+                {propertyImages.length > 0 && (
+                  <div className="col-span-full space-y-2">
+                    <h3 className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">Saved images</h3>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                      {propertyImages.map((image) => (
+                        <article key={image.id} className="overflow-hidden border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
+                          <img src={getPropertyImageSource(image.imageUrl)} alt={image.fileName} className="h-32 w-full object-cover" />
+                          <div className="space-y-1 p-2 text-[11px]">
+                            <p className="truncate font-semibold">{image.fileName}</p>
+                            <p className="text-slate-500">
+                              {image.scope === 'PROPERTY' ? 'Property' : `${image.scope === 'ROOM_TYPE' ? 'Type' : 'Category'}: ${image.scopeValue}`}
+                            </p>
+                            {editorMode === 'edit' && (
+                              <button
+                                type="button"
+                                disabled={isSaving}
+                                onClick={() => void deletePropertyImage(image)}
+                                className="font-bold text-red-700 disabled:opacity-50 dark:text-red-300"
+                              >
+                                Delete image
+                              </button>
+                            )}
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </fieldset>
               {hostelTypes.includes(form.type) && (
                 <fieldset
@@ -694,6 +1001,27 @@ export const PropertyList: React.FC = () => {
                             {fee.feeType === 'UNIT_FEE' && (
                               <span className="mt-1 inline-block text-[11px] font-medium text-blue-700 dark:text-blue-300">
                                 Included by default
+                              </span>
+                            )}
+                            {fee.feeType === 'MESS_FEE' && editorMode === 'edit' && (
+                              <label className="mt-2 flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                                <input
+                                  type="checkbox"
+                                  checked={fee.isActive}
+                                  disabled={isSaving}
+                                  onChange={(event) =>
+                                    updateFeeConfig(fee.feeType, (item) => ({
+                                      ...item,
+                                      isActive: event.target.checked,
+                                    }))
+                                  }
+                                />
+                                Activate mess menu and expenses
+                              </label>
+                            )}
+                            {fee.feeType === 'MESS_FEE' && editorMode === 'view' && (
+                              <span className={`mt-1 inline-block text-[11px] font-medium ${fee.isActive ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500'}`}>
+                                {fee.isActive ? 'Mess management enabled' : 'Mess management disabled'}
                               </span>
                             )}
                           </div>

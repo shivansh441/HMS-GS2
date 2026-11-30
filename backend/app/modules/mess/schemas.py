@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -71,3 +72,19 @@ class MenuScheduleResponse(BaseModel):
     mess_id: int = Field(alias="messId")
     scheduled_date: date = Field(alias="scheduledDate")
     items: list[MenuItemResponse]
+
+
+class MessExpenseRequest(MessRequest):
+    expense_date: date = Field(alias="expenseDate")
+    description: str = Field(min_length=1, max_length=255)
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+
+
+class MessExpenseResponse(BaseModel):
+    id: int
+    mess_id: int = Field(alias="messId")
+    expense_date: date = Field(alias="expenseDate")
+    description: str
+    amount: Decimal
+    created_at: datetime = Field(alias="createdAt")
+    updated_at: datetime = Field(alias="updatedAt")

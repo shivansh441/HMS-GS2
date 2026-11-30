@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 
+from app.core.config import settings
 from app.core.crypto import decrypt_data, process_id_document
 from app.core.permissions import Role
 from app.core.security import create_access_token
@@ -339,6 +340,35 @@ def test_bulk_preview_create_collision_and_matrix(client: TestClient, db_session
     assert len(floors[0]["rooms"][0]["beds"]) == 2
 
 
+def test_bulk_hostel_quad_rooms_create_four_quad_beds(client: TestClient, db_session):
+    headers = _headers(db_session)
+    prop = _create_property(client, headers, "HOSTEL_COED")
+
+    created = client.post(
+        f"/api/v1/properties/{prop['id']}/units/bulk",
+        headers=headers,
+        json={
+            "floors": [1],
+            "roomsPerFloor": 1,
+            "bedsPerRoom": 4,
+            "category": "CLASSIC",
+            "sharingType": "QUAD",
+            "baseRateMonthly": "9000.00",
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["bedCount"] == 4
+    matrix = client.get(
+        f"/api/v1/properties/{prop['id']}/units/matrix",
+        headers=headers,
+    )
+    assert matrix.status_code == 200, matrix.text
+    quad_room = matrix.json()["floors"][0]["rooms"][0]
+    assert quad_room["sharingType"] == "QUAD"
+    assert len(quad_room["beds"]) == 4
+    assert all(bed["sharingType"] == "QUAD" for bed in quad_room["beds"])
+
+
 def test_hostel_room_creation_generates_configured_child_beds(client: TestClient, db_session):
     headers = _headers(db_session)
     prop = _create_property(client, headers, "HOSTEL_COED")
@@ -634,10 +664,17 @@ def test_public_property_catalog_filters_type_and_location(client: TestClient, d
     hotel = _create_property(client, headers, "HOTEL")
     hostel = _create_property(client, headers, "HOSTEL_BOYS")
 
+    hotel_record = db_session.get(Property, hotel["id"])
+    assert hotel_record is not None
+    hotel_record.contact_email = "hotel@example.com"
+    db_session.commit()
     hotels = client.get("/api/v1/public/properties", params={"type": "HOTEL"})
     assert hotels.status_code == 200, hotels.text
     assert hotel["id"] in {item["id"] for item in hotels.json()}
     assert all(item["type"] == "HOTEL" for item in hotels.json())
+    public_hotel = next(item for item in hotels.json() if item["id"] == hotel["id"])
+    assert public_hotel["contactPhone"] == hotel_record.contact_phone
+    assert public_hotel["contactEmail"] == hotel_record.contact_email
     hostel_record = db_session.get(Property, hostel["id"])
     assert hostel_record is not None
 
@@ -1755,6 +1792,31 @@ def test_admin_can_edit_and_delete_unassigned_room(client: TestClient, db_sessio
     assert len(edited_room["beds"]) == 1
     assert edited_room["beds"][0]["unitNumber"] == "EDIT-201-A"
 
+    updated_quad = client.put(
+        f"/api/v1/units/{room_id}",
+        headers=headers,
+        json={
+            "unitNumber": "EDIT-401",
+            "floor": 4,
+            "category": "CLASSIC",
+            "sharingType": "QUAD",
+            "capacity": 4,
+            "bedsPerRoom": 4,
+            "baseRateMonthly": "12000.00",
+        },
+    )
+    assert updated_quad.status_code == 200, updated_quad.text
+    assert updated_quad.json()["sharingType"] == "QUAD"
+    matrix = client.get(
+        f"/api/v1/properties/{prop['id']}/units/matrix",
+        headers=headers,
+    )
+    rooms = [room for floor in matrix.json()["floors"] for room in floor["rooms"]]
+    edited_quad = next(room for room in rooms if room["id"] == room_id)
+    assert edited_quad["unitNumber"] == "EDIT-401"
+    assert len(edited_quad["beds"]) == 4
+    assert all(bed["sharingType"] == "QUAD" for bed in edited_quad["beds"])
+
     deleted = client.delete(f"/api/v1/units/{room_id}", headers=headers)
     assert deleted.status_code == 204, deleted.text
     assert db_session.get(Unit, room_id) is None
@@ -2126,3 +2188,263 @@ def test_room_change_is_scheduled_for_next_month_and_keeps_fee_periods(client: T
     db_session.commit()
     next_month_invoices, _ = generate_monthly_invoices(db_session, property_record, expected_next_month)
     assert [invoice.unit_assignment_id for invoice in next_month_invoices] == [pending_assignment.id]
+
+
+def test_property_images_upload_public_display_and_room_matching(
+    client: TestClient,
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "PROPERTY_IMAGE_STORAGE_DIR", str(tmp_path))
+    headers = _headers(db_session)
+    prop = _create_property(client, headers)
+    png_content = b"\x89PNG\r\n\x1a\nproperty image test"
+
+    def upload_image(scope: str, file_name: str, scope_value: str | None = None):
+        data = {"imageScope": scope}
+        if scope_value:
+            data["scopeValue"] = scope_value
+        return client.post(
+            f"/api/v1/admin/properties/{prop['id']}/images",
+            headers=headers,
+            data=data,
+            files={"file": (file_name, png_content, "image/png")},
+        )
+
+    property_image = upload_image("PROPERTY", "cover.png")
+    invalid_room_type = upload_image("ROOM_TYPE", "single.png", "SINGLE")
+    category_image = upload_image("ROOM_CATEGORY", "deluxe.png", "DELUXE")
+    assert property_image.status_code == 201, property_image.text
+    assert invalid_room_type.status_code == 400
+    assert category_image.status_code == 201, category_image.text
+
+    unit_response = client.post(
+        f"/api/v1/properties/{prop['id']}/units",
+        headers=headers,
+        json={
+            "unitNumber": "DELUXE-101",
+            "floor": 1,
+            "type": "ROOM",
+            "category": "DELUXE",
+            "capacity": 2,
+            "defaultPricePerNight": "4000.00",
+        },
+    )
+    assert unit_response.status_code == 201, unit_response.text
+
+    fallback_unit_response = client.post(
+        f"/api/v1/properties/{prop['id']}/units",
+        headers=headers,
+        json={
+            "unitNumber": "CLASSIC-101",
+            "floor": 1,
+            "type": "ROOM",
+            "category": "CLASSIC",
+            "capacity": 1,
+            "defaultPricePerNight": "2500.00",
+        },
+    )
+    assert fallback_unit_response.status_code == 201, fallback_unit_response.text
+
+    saved_images = client.get(
+        f"/api/v1/admin/properties/{prop['id']}/images",
+        headers=headers,
+    )
+    assert saved_images.status_code == 200, saved_images.text
+    assert len(saved_images.json()) == 2
+
+    public_properties = client.get("/api/v1/public/properties")
+    assert public_properties.status_code == 200, public_properties.text
+    public_property = next(
+        item for item in public_properties.json() if item["id"] == prop["id"]
+    )
+    assert [image["id"] for image in public_property["images"]] == [
+        property_image.json()["id"]
+    ]
+
+    public_units = client.get(
+        "/api/v1/public/units/search",
+        params={"propertyId": prop["id"]},
+    )
+    assert public_units.status_code == 200, public_units.text
+    deluxe_unit = next(item for item in public_units.json() if item["unitNumber"] == "DELUXE-101")
+    assert [image["id"] for image in deluxe_unit["images"]] == [
+        category_image.json()["id"]
+    ]
+    fallback_unit = next(
+        item for item in public_units.json() if item["unitNumber"] == "CLASSIC-101"
+    )
+    assert [image["id"] for image in fallback_unit["images"]] == [
+        property_image.json()["id"]
+    ]
+
+    property_details = client.get(
+        f"/api/v1/admin/properties/{prop['id']}",
+        headers=headers,
+    ).json()
+    incompatible_type_change = client.put(
+        f"/api/v1/admin/properties/{prop['id']}",
+        headers=headers,
+        json={
+            "name": property_details["name"],
+            "type": "HOSTEL_COED",
+            "status": property_details["status"],
+            "floors": property_details["floors"],
+            "address": property_details["address"],
+            "city": property_details["city"],
+            "state": property_details["state"],
+            "pincode": property_details["pincode"],
+            "contactPhone": property_details["contactPhone"],
+            "contactEmail": property_details["contactEmail"],
+            "facilities": property_details["facilities"],
+            "currency": property_details["currency"],
+            "timezone": property_details["timezone"],
+            "hasMessFacility": False,
+        },
+    )
+    assert incompatible_type_change.status_code == 400
+    assert incompatible_type_change.json()["error"]["code"] == "PROPERTY_IMAGE_SCOPE_MISMATCH"
+
+    image_response = client.get(property_image.json()["imageUrl"])
+    assert image_response.status_code == 200
+    assert image_response.content == png_content
+    assert image_response.headers["content-type"].startswith("image/png")
+
+    deleted = client.delete(
+        f"/api/v1/admin/properties/{prop['id']}/images/{category_image.json()['id']}",
+        headers=headers,
+    )
+    assert deleted.status_code == 204
+    assert len(
+        client.get(
+            f"/api/v1/admin/properties/{prop['id']}/images",
+            headers=headers,
+        ).json()
+    ) == 1
+
+
+def test_hostel_images_use_schema_room_types_only(
+    client: TestClient,
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "PROPERTY_IMAGE_STORAGE_DIR", str(tmp_path))
+    headers = _headers(db_session)
+    prop = _create_property(client, headers, "HOSTEL_COED")
+    png_content = b"\x89PNG\r\n\x1a\nhostel image test"
+    image_url = f"/api/v1/admin/properties/{prop['id']}/images"
+
+    room_type_image = client.post(
+        image_url,
+        headers=headers,
+        data={"imageScope": "ROOM_TYPE", "scopeValue": "DOUBLE"},
+        files={"file": ("double.png", png_content, "image/png")},
+    )
+    assert room_type_image.status_code == 201, room_type_image.text
+
+    invalid_room_category = client.post(
+        image_url,
+        headers=headers,
+        data={"imageScope": "ROOM_CATEGORY", "scopeValue": "CLASSIC"},
+        files={"file": ("classic.png", png_content, "image/png")},
+    )
+    assert invalid_room_category.status_code == 400
+
+    quad_room_type_image = client.post(
+        image_url,
+        headers=headers,
+        data={"imageScope": "ROOM_TYPE", "scopeValue": "QUAD"},
+        files={"file": ("quad.png", png_content, "image/png")},
+    )
+    assert quad_room_type_image.status_code == 201, quad_room_type_image.text
+
+    units_url = f"/api/v1/properties/{prop['id']}/units"
+    room_response = client.post(
+        units_url,
+        headers=headers,
+        json={
+            "unitNumber": "DOUBLE-101",
+            "floor": 1,
+            "type": "ROOM",
+            "category": "CLASSIC",
+            "sharingType": "DOUBLE",
+            "capacity": 2,
+            "bedsPerRoom": 2,
+            "baseRateMonthly": "9000.00",
+        },
+    )
+    assert room_response.status_code == 201, room_response.text
+
+    invalid_quad_room = client.post(
+        units_url,
+        headers=headers,
+        json={
+            "unitNumber": "QUAD-INVALID",
+            "floor": 1,
+            "type": "ROOM",
+            "category": "CLASSIC",
+            "sharingType": "QUAD",
+            "capacity": 3,
+            "bedsPerRoom": 3,
+            "baseRateMonthly": "9000.00",
+        },
+    )
+    assert invalid_quad_room.status_code == 400
+
+    quad_room = client.post(
+        units_url,
+        headers=headers,
+        json={
+            "unitNumber": "QUAD-101",
+            "floor": 1,
+            "type": "ROOM",
+            "category": "CLASSIC",
+            "sharingType": "QUAD",
+            "capacity": 4,
+            "bedsPerRoom": 4,
+            "baseRateMonthly": "9500.00",
+        },
+    )
+    assert quad_room.status_code == 201, quad_room.text
+    assert quad_room.json()["sharingType"] == "QUAD"
+
+    public_units = client.get(
+        "/api/v1/public/units/search",
+        params={"propertyId": prop["id"]},
+    )
+    assert public_units.status_code == 200, public_units.text
+    double_beds = [unit for unit in public_units.json() if unit["sharingType"] == "DOUBLE"]
+    quad_beds = [unit for unit in public_units.json() if unit["sharingType"] == "QUAD"]
+    assert len(double_beds) == 2
+    assert len(quad_beds) == 4
+    assert all([image["id"] for image in unit["images"]] == [room_type_image.json()["id"]] for unit in double_beds)
+    assert all([image["id"] for image in unit["images"]] == [quad_room_type_image.json()["id"]] for unit in quad_beds)
+
+
+def test_property_image_upload_rejects_invalid_scope_and_content(
+    client: TestClient,
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "PROPERTY_IMAGE_STORAGE_DIR", str(tmp_path))
+    headers = _headers(db_session)
+    prop = _create_property(client, headers)
+    invalid_scope = client.post(
+        f"/api/v1/admin/properties/{prop['id']}/images",
+        headers=headers,
+        data={"imageScope": "ROOM_TYPE", "scopeValue": "INVALID"},
+        files={"file": ("invalid.png", b"\x89PNG\r\n\x1a\ncontent", "image/png")},
+    )
+    assert invalid_scope.status_code == 400
+
+    invalid_content = client.post(
+        f"/api/v1/admin/properties/{prop['id']}/images",
+        headers=headers,
+        data={"imageScope": "PROPERTY"},
+        files={"file": ("invalid.jpg", b"not a jpeg", "image/jpeg")},
+    )
+    assert invalid_content.status_code == 400
+    assert list(tmp_path.iterdir()) == []

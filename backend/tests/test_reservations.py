@@ -127,6 +127,18 @@ def test_hostel_reservations_cannot_assign_multiple_beds_to_one_customer(
     assert legacy_response.status_code == 201, legacy_response.text
     reservation = db_session.get(ReservationRequest, legacy_response.json()["id"])
     assert reservation is not None
+    quad_payload = _reservation_payload(property_id)
+    quad_payload.update(
+        {
+            "requestedCategory": "CLASSIC",
+            "requestedType": "BED",
+            "requestedSharingType": "QUAD",
+        }
+    )
+    quad_response = client.post("/api/v1/reservations", json=quad_payload)
+    assert quad_response.status_code == 201, quad_response.text
+    assert quad_response.json()["requestedSharingType"] == "QUAD"
+
     reservation.requested_quantity = 3
     db_session.commit()
     approved = client.patch(

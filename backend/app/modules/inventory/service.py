@@ -28,7 +28,6 @@ from app.core.scoping import get_allowed_property_ids
 from app.db.models import (
     AssignmentStatus,
     Floor,
-    MessFacility,
     Property,
     PropertyFeeConfig,
     StayOccupant,
@@ -183,6 +182,7 @@ def create_property(
     prop = Property(
         code=_property_code(db, payload.city),
         name=payload.name,
+        description=payload.description,
         type=payload.type.value,
         has_mess_facility=payload.has_mess_facility,
         status="ACTIVE",
@@ -219,8 +219,6 @@ def create_property(
                 billing_timing="AT_ASSIGNMENT",
             )
         )
-    if prop.has_mess_facility:
-        db.add(MessFacility(property_id=prop.id, name="Main Mess", is_default=True))
     return prop
 
 
@@ -240,6 +238,7 @@ def update_property(
     if mess_enabled and payload.type.value not in HOSTEL_TYPES:
         raise BadRequestError("Mess facilities can only be enabled for hostel properties")
     prop.name = payload.name
+    prop.description = payload.description
     prop.type = payload.type.value
     if payload.has_mess_facility is not None:
         prop.has_mess_facility = payload.has_mess_facility
@@ -260,8 +259,6 @@ def update_property(
         ).all()
         for fee_config in fee_configs:
             fee_config.is_active = False
-    if prop.has_mess_facility and not prop.mess_facilities:
-        db.add(MessFacility(property_id=prop.id, name="Main Mess", is_default=True))
     return prop
 
 
@@ -300,6 +297,17 @@ def property_summaries(db: Session, properties: list[Property]) -> list[dict[str
             .group_by(Unit.property_id)
         ).all()
     }
+    mess_fee_property_ids = set(
+        db.scalars(
+            select(PropertyFeeConfig.property_id)
+            .where(
+                PropertyFeeConfig.property_id.in_(property_ids),
+                PropertyFeeConfig.fee_type == FeeType.MESS_FEE.value,
+                PropertyFeeConfig.is_active.is_(True),
+            )
+            .distinct()
+        ).all()
+    )
 
     summaries = []
     for prop in properties:
@@ -309,9 +317,11 @@ def property_summaries(db: Session, properties: list[Property]) -> list[dict[str
                 "id": prop.id,
                 "code": prop.code,
                 "name": prop.name,
+                "description": prop.description,
                 "type": prop.type,
                 "status": prop.status,
                 "hasMessFacility": prop.has_mess_facility,
+                "hasMessFee": prop.id in mess_fee_property_ids,
                 "timezone": prop.timezone,
                 "currency": prop.currency,
                 "floors": prop.floors,
@@ -378,6 +388,7 @@ def _create_unit_record(
             SharingType.SINGLE: 1,
             SharingType.DOUBLE: 2,
             SharingType.TRIPLE: 3,
+            SharingType.QUAD: 4,
         }
         if sharing_type is None:
             sharing_type = (
@@ -390,9 +401,12 @@ def _create_unit_record(
                 }.get(capacity)
             )
         if sharing_type == SharingType.DORMITORY:
-            if capacity < 4:
-                raise BadRequestError("Dormitory sharing requires capacity for at least four beds")
-        elif sharing_type is not None and capacity != expected_capacity[sharing_type]:
+            if capacity < 4 or payload.category != UnitCategory.DORMITORY:
+                raise BadRequestError("Dormitory sharing requires the dormitory category and at least four beds")
+        elif sharing_type is not None and (
+            capacity != expected_capacity[sharing_type]
+            or payload.category == UnitCategory.DORMITORY
+        ):
             raise BadRequestError(
                 f"{sharing_type.value.title()} sharing requires capacity {expected_capacity[sharing_type]}"
             )
@@ -520,6 +534,7 @@ def update_unit(
                 SharingType.SINGLE: 1,
                 SharingType.DOUBLE: 2,
                 SharingType.TRIPLE: 3,
+                SharingType.QUAD: 4,
             }[sharing_type]
             if capacity != expected_capacity or payload.category == UnitCategory.DORMITORY:
                 raise BadRequestError(
@@ -674,17 +689,22 @@ def bulk_create_units(
         )
         if sharing_type is None:
             raise BadRequestError("Hostel inventory requires a sharing type")
-        if sharing_type == SharingType.DORMITORY and payload.beds_per_room < 4:
-            raise BadRequestError("Dormitory sharing requires at least four beds per room")
+        if sharing_type == SharingType.DORMITORY:
+            if payload.beds_per_room < 4 or payload.category != UnitCategory.DORMITORY:
+                raise BadRequestError("Dormitory sharing requires the dormitory category and at least four beds per room")
         if sharing_type != SharingType.DORMITORY:
             expected_beds = {
                 SharingType.SINGLE: 1,
                 SharingType.DOUBLE: 2,
                 SharingType.TRIPLE: 3,
+                SharingType.QUAD: 4,
             }[sharing_type]
-            if payload.beds_per_room and payload.beds_per_room != expected_beds:
+            if (
+                payload.beds_per_room != expected_beds
+                or payload.category == UnitCategory.DORMITORY
+            ):
                 raise BadRequestError(
-                    f"{sharing_type.value.title()} sharing requires {expected_beds} beds per room"
+                    f"{sharing_type.value.title()} sharing requires {expected_beds} beds per room and a non-dormitory category"
                 )
 
     room_previews: list[dict[str, Any]] = []

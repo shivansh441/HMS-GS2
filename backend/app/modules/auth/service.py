@@ -288,8 +288,8 @@ def register_customer_flow(
     last_name: str,
     date_of_birth: date,
     phone: str | None,
-    id_document_type: str,
-    id_document_number: str,
+    id_document_type: str | None,
+    id_document_number: str | None,
     ip: str,
     user_agent: str | None,
 ) -> dict[str, Any]:
@@ -303,7 +303,9 @@ def register_customer_flow(
 
     clean_email = email.strip().lower()
     full_name = f"{first_name.strip()} {last_name.strip()}"
-    encrypted_id, id_last4, id_lookup_hash = process_id_document(id_document_number)
+    encrypted_id = id_last4 = id_lookup_hash = None
+    if id_document_number:
+        encrypted_id, id_last4, id_lookup_hash = process_id_document(id_document_number)
     existing = db.scalar(select(User).where(User.email == clean_email))
 
     if existing:

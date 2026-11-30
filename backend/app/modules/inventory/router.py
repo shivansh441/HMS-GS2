@@ -1,13 +1,18 @@
 import calendar
+import os
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy import and_, exists, func, not_, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, selectinload
 
+from app.core.config import settings
 from app.core.crypto import process_id_document
 from app.core.errors import (
     BadRequestError,
@@ -20,6 +25,8 @@ from app.core.permissions import (
     CustomerLinkSource,
     PropertyType,
     Role,
+    SharingType,
+    UnitCategory,
     UnitStatus,
     UnitType,
 )
@@ -30,13 +37,13 @@ from app.db.models import (
     AssignmentStatus,
     BillingStrategy,
     CustomerPersona,
-    CustomerOccupantProfile,
     CustomerPropertyLink,
     DepositEscrow,
     MonthlyInvoice,
     PaymentReceipt,
     Property,
     PropertyFeeConfig,
+    PropertyImage,
     ReservationRequest,
     ReservationStatus,
     StayOccupant,
@@ -70,6 +77,7 @@ from app.modules.inventory.schemas import (
     PropertyCreateRequest,
     PropertyFeeCreateRequest,
     PropertyFeeResponse,
+    PropertyImageResponse,
     PropertyItemResponse,
     PropertyUpdateRequest,
     PublicPropertyResponse,
@@ -77,14 +85,13 @@ from app.modules.inventory.schemas import (
     StayAssignmentCreateRequest,
     StayAssignmentResponse,
     StayAssignmentSummaryResponse,
-    StayCollectedAmountResponse,
     StayCheckInRequest,
     StayCheckOutRequest,
-    StayRoomChangeRequest,
+    StayCollectedAmountResponse,
     StayHistoryItem,
     StayOccupantResponse,
     StayOccupantsUpdate,
-    UnitCategory,
+    StayRoomChangeRequest,
     UnitCreateRequest,
     UnitResponse,
     UnitStatusRequest,
@@ -103,16 +110,24 @@ from app.modules.inventory.service import (
     has_active_user_assignment,
     has_open_unit_assignment,
     property_matrix,
-    property_summary,
     property_summaries,
+    property_summary,
     require_admin,
     soft_delete_property,
     unit_public_record,
-    update_unit,
     update_property,
+    update_unit,
 )
 
 inventory_router = APIRouter(tags=["Property Inventory"])
+MAX_PROPERTY_IMAGE_BYTES = 8 * 1024 * 1024
+PROPERTY_IMAGE_TYPES = {
+    "image/jpeg": (b"\xff\xd8\xff", ".jpg"),
+    "image/png": (b"\x89PNG\r\n\x1a\n", ".png"),
+    "image/webp": (b"RIFF", ".webp"),
+}
+ROOM_IMAGE_TYPES = {sharing_type.value for sharing_type in SharingType}
+ROOM_IMAGE_CATEGORIES = {category.value for category in UnitCategory}
 
 
 def get_optional_inventory_user(
@@ -139,6 +154,74 @@ def get_optional_inventory_user(
 
 def _property_response(db: Session, prop: Property) -> PropertyItemResponse:
     return PropertyItemResponse.model_validate(property_summary(db, prop))
+
+
+def _property_image_url(image_id: str) -> str:
+    return f"/api/v1/public/property-images/{image_id}"
+
+
+def _property_image_response(image: PropertyImage) -> PropertyImageResponse:
+    return PropertyImageResponse(
+        id=image.id,
+        scope=image.image_scope,
+        scopeValue=image.scope_value,
+        imageUrl=_property_image_url(image.id),
+        contentType=image.content_type,
+        fileName=image.file_name,
+        createdAt=image.created_at,
+    )
+
+
+def _property_image_path(storage_key: str) -> Path:
+    return Path(settings.PROPERTY_IMAGE_STORAGE_DIR) / storage_key
+
+
+def _unit_room_image_types(unit: Unit) -> set[str]:
+    if unit.sharing_type:
+        return {unit.sharing_type}
+    if unit.category == "DORMITORY":
+        return {"DORMITORY"}
+    capacity_type = {
+        1: "SINGLE",
+        2: "DOUBLE",
+        3: "TRIPLE",
+    }.get(unit.capacity)
+    return {capacity_type} if capacity_type else set()
+
+
+def _image_scope_allowed_for_property(image_scope: str, property_type: str) -> bool:
+    if image_scope == "PROPERTY":
+        return True
+    if property_type in BED_LEVEL_TYPES:
+        return image_scope == "ROOM_TYPE"
+    return property_type == PropertyType.HOTEL.value and image_scope == "ROOM_CATEGORY"
+
+
+def _validate_property_image_scope(
+    image_scope: str,
+    scope_value: str | None,
+    property_type: str,
+) -> tuple[str, str | None]:
+    scope = image_scope.strip().upper()
+    value = scope_value.strip().upper() if scope_value and scope_value.strip() else None
+    if scope == "PROPERTY":
+        if value:
+            raise BadRequestError("Property images cannot have a room type or category")
+        return scope, None
+    if scope == "ROOM_TYPE" and _image_scope_allowed_for_property(scope, property_type) and value in ROOM_IMAGE_TYPES:
+        return scope, value
+    if scope == "ROOM_CATEGORY" and _image_scope_allowed_for_property(scope, property_type) and value in ROOM_IMAGE_CATEGORIES:
+        return scope, value
+    raise BadRequestError(
+        "Hostels use valid room types; hotels use valid room categories"
+    )
+
+
+def _valid_property_image(media_type: str, content: bytes) -> bool:
+    signature = PROPERTY_IMAGE_TYPES.get(media_type)
+    if not signature or not content.startswith(signature[0]):
+        return False
+    return media_type != "image/webp" or content[8:12] == b"WEBP"
 
 
 def _scoped_property(
@@ -295,19 +378,67 @@ def list_public_properties_endpoint(
                 raise BadRequestError("Invalid property type", code="INVALID_PROPERTY_TYPE") from error
             query = query.where(Property.type == normalized_type)
     properties = db.scalars(query.order_by(Property.city, Property.name)).all()
+    property_ids = [prop.id for prop in properties]
+    images_by_property: dict[str, list[PropertyImage]] = {}
+    if property_ids:
+        images = db.scalars(
+            select(PropertyImage)
+            .where(
+                PropertyImage.property_id.in_(property_ids),
+                PropertyImage.image_scope == "PROPERTY",
+            )
+            .order_by(PropertyImage.created_at, PropertyImage.id)
+        ).all()
+        for image in images:
+            images_by_property.setdefault(image.property_id, []).append(image)
     return [
         PublicPropertyResponse(
             id=prop.id,
             code=prop.code,
             name=prop.name,
+            description=prop.description,
             type=prop.type,
+            address=prop.address,
             city=prop.city,
             state=prop.state,
+            pincode=prop.pincode,
+            contactPhone=prop.contact_phone,
+            contactEmail=prop.contact_email,
             currency=prop.currency,
             facilities=prop.facilities or [],
+            images=[
+                _property_image_response(image)
+                for image in images_by_property.get(prop.id, [])
+            ],
         )
         for prop in properties
     ]
+
+
+@inventory_router.get("/public/property-images/{image_id}", include_in_schema=False)
+def get_public_property_image(
+    image_id: str,
+    db: Session = Depends(get_db),
+):
+    image = db.scalar(
+        select(PropertyImage)
+        .join(Property, Property.id == PropertyImage.property_id)
+        .where(
+            PropertyImage.id == image_id,
+            Property.is_deleted.is_(False),
+            Property.status == "ACTIVE",
+        )
+    )
+    if not image:
+        raise NotFoundError("Property image not found")
+    image_path = _property_image_path(image.storage_key)
+    if not image_path.is_file():
+        raise NotFoundError("Property image file not found")
+    return FileResponse(
+        image_path,
+        media_type=image.content_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @inventory_router.get("/properties/{property_id}")
@@ -333,6 +464,7 @@ def get_property_endpoint(
     floors = property_matrix(db, prop, reveal_internal) if include_unit_matrix else []
     return {
         **property_summary(db, prop),
+        "description": prop.description,
         "address": prop.address,
         "city": prop.city,
         "state": prop.state,
@@ -343,6 +475,169 @@ def get_property_endpoint(
         "unitMatrix": floors,
         "feeConfigs": [_fee_response(fee, reveal_internal).model_dump(by_alias=True) for fee in fees],
     }
+
+
+@inventory_router.get(
+    "/properties/{property_id}/images",
+    response_model=list[PropertyImageResponse],
+)
+@inventory_router.get(
+    "/admin/properties/{property_id}/images",
+    response_model=list[PropertyImageResponse],
+)
+def list_property_images(
+    property_id: str,
+    actor: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
+    property_scope: set[str] = Depends(get_property_scope),
+):
+    require_admin(actor)
+    prop = _scoped_property(db, actor, property_id, property_scope)
+    images = db.scalars(
+        select(PropertyImage)
+        .where(PropertyImage.property_id == prop.id)
+        .order_by(PropertyImage.image_scope, PropertyImage.scope_value, PropertyImage.created_at)
+    ).all()
+    return [_property_image_response(image) for image in images]
+
+
+@inventory_router.post(
+    "/properties/{property_id}/images",
+    response_model=PropertyImageResponse,
+    status_code=201,
+)
+@inventory_router.post(
+    "/admin/properties/{property_id}/images",
+    response_model=PropertyImageResponse,
+    status_code=201,
+)
+async def upload_property_image(
+    property_id: str,
+    request: Request,
+    image_scope: str = Form(alias="imageScope"),
+    scope_value: str | None = Form(default=None, alias="scopeValue"),
+    file: UploadFile = File(...),
+    actor: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
+    property_scope: set[str] = Depends(get_property_scope),
+):
+    require_admin(actor)
+    prop = _scoped_property(db, actor, property_id, property_scope)
+    scope, value = _validate_property_image_scope(image_scope, scope_value, prop.type)
+    media_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    content = await file.read(MAX_PROPERTY_IMAGE_BYTES + 1)
+    await file.close()
+    if not content:
+        raise BadRequestError("The image file is empty", code="EMPTY_PROPERTY_IMAGE")
+    if len(content) > MAX_PROPERTY_IMAGE_BYTES:
+        raise BadRequestError("Property images must be 8 MB or smaller", code="PROPERTY_IMAGE_TOO_LARGE")
+    if not _valid_property_image(media_type, content):
+        raise BadRequestError(
+            "Upload a valid JPEG, PNG, or WebP image",
+            code="UNSUPPORTED_PROPERTY_IMAGE",
+        )
+
+    image_id = str(uuid4())
+    extension = PROPERTY_IMAGE_TYPES[media_type][1]
+    storage_key = f"{image_id}{extension}"
+    storage_dir = Path(settings.PROPERTY_IMAGE_STORAGE_DIR)
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    target_path = storage_dir / storage_key
+    temporary_path = storage_dir / f".{image_id}.{uuid4().hex}.tmp"
+    temporary_path.write_bytes(content)
+    try:
+        os.replace(temporary_path, target_path)
+        file_name = (file.filename or "property-image").replace("\\", "/").rsplit("/", 1)[-1][:255]
+        image = PropertyImage(
+            id=image_id,
+            property_id=prop.id,
+            image_scope=scope,
+            scope_value=value,
+            storage_key=storage_key,
+            content_type=media_type,
+            file_name=file_name or "property-image",
+        )
+        db.add(image)
+        write_audit_log(
+            db,
+            action="PROPERTY_IMAGE_UPLOADED",
+            actor_user_id=actor.id,
+            property_id=prop.id,
+            details={
+                "entity": "property_image",
+                "after": {
+                    "imageId": image.id,
+                    "scope": image.image_scope,
+                    "scopeValue": image.scope_value,
+                    "fileName": image.file_name,
+                },
+            },
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
+        db.refresh(image)
+        db.commit()
+        return _property_image_response(image)
+    except SQLAlchemyError:
+        db.rollback()
+        target_path.unlink(missing_ok=True)
+        raise
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+@inventory_router.delete(
+    "/properties/{property_id}/images/{image_id}",
+    status_code=204,
+)
+@inventory_router.delete(
+    "/admin/properties/{property_id}/images/{image_id}",
+    status_code=204,
+)
+def delete_property_image(
+    property_id: str,
+    image_id: str,
+    request: Request,
+    actor: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
+    property_scope: set[str] = Depends(get_property_scope),
+):
+    require_admin(actor)
+    prop = _scoped_property(db, actor, property_id, property_scope)
+    image = db.scalar(
+        select(PropertyImage).where(
+            PropertyImage.id == image_id,
+            PropertyImage.property_id == prop.id,
+        )
+    )
+    if not image:
+        raise NotFoundError("Property image not found")
+    image_path = _property_image_path(image.storage_key)
+    db.delete(image)
+    write_audit_log(
+        db,
+        action="PROPERTY_IMAGE_DELETED",
+        actor_user_id=actor.id,
+        property_id=prop.id,
+        details={
+            "entity": "property_image",
+            "before": {
+                "imageId": image.id,
+                "scope": image.image_scope,
+                "scopeValue": image.scope_value,
+                "fileName": image.file_name,
+            },
+        },
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+    image_path.unlink(missing_ok=True)
+    return None
 
 
 @inventory_router.put("/properties/{property_id}", response_model=PropertyItemResponse)
@@ -357,6 +652,21 @@ def update_property_endpoint(
 ):
     require_admin(actor)
     prop = _scoped_property(db, actor, property_id, property_scope)
+    if payload.type.value != prop.type:
+        existing_image_scopes = db.scalars(
+            select(PropertyImage.image_scope).where(
+                PropertyImage.property_id == prop.id,
+                PropertyImage.image_scope != "PROPERTY",
+            )
+        ).all()
+        if any(
+            not _image_scope_allowed_for_property(scope, payload.type.value)
+            for scope in existing_image_scopes
+        ):
+            raise BadRequestError(
+                "Delete incompatible room images before changing the property type",
+                code="PROPERTY_IMAGE_SCOPE_MISMATCH",
+            )
     before = {
         "name": prop.name,
         "type": prop.type,
@@ -2477,4 +2787,33 @@ def search_public_units_endpoint(
         if max_price is not None:
             query = query.where(price_column <= max_price)
     units = db.scalars(query).all()
-    return [unit_public_record(unit, prop) for unit in units]
+    property_images = db.scalars(
+        select(PropertyImage)
+        .where(PropertyImage.property_id == prop.id)
+        .order_by(PropertyImage.created_at, PropertyImage.id)
+    ).all()
+    property_cover_images = [
+        image for image in property_images if image.image_scope == "PROPERTY"
+    ]
+    response = []
+    for unit in units:
+        matching_images = [
+            image
+            for image in property_images
+            if (
+                image.image_scope == "ROOM_TYPE"
+                and _image_scope_allowed_for_property(image.image_scope, prop.type)
+                and image.scope_value in _unit_room_image_types(unit)
+            )
+            or (
+                image.image_scope == "ROOM_CATEGORY"
+                and _image_scope_allowed_for_property(image.image_scope, prop.type)
+                and image.scope_value == unit.category
+            )
+        ]
+        images = matching_images or property_cover_images
+        response.append({
+            **unit_public_record(unit, prop),
+            "images": [_property_image_response(image) for image in images],
+        })
+    return response

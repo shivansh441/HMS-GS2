@@ -92,7 +92,9 @@ const AdminLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   } = useAuth();
   const location = useLocation();
   const activeProperty = properties.find((property) => property.id === selectedPropertyId);
-  const showMessManagement = selectedPropertyId === 'ALL' || activeProperty?.hasMessFacility === true;
+  const showMessManagement = selectedPropertyId === 'ALL'
+    ? properties.some((property) => property.hasMessFee)
+    : activeProperty?.hasMessFee === true;
   if (!user) return null;
   const showSystemSection =
     user.role === 'ADMIN' ||
@@ -303,7 +305,7 @@ const AdminLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
               <Link
                 to="/admin/mess"
                 className={`flex items-center space-x-2.5 px-3 py-2 rounded-none ${
-                  location.pathname === '/admin/mess'
+                  location.pathname.startsWith('/admin/mess')
                     ? 'bg-slate-900 text-white dark:bg-blue-600'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
                 }`}
@@ -447,6 +449,14 @@ export const App: React.FC = () => {
               />
               <Route
                 path="/admin/mess"
+                element={
+                  <RequirePermission permission="VIEW_PROPERTIES">
+                    <AdminMessPage />
+                  </RequirePermission>
+                }
+              />
+              <Route
+                path="/admin/mess/expenses"
                 element={
                   <RequirePermission permission="VIEW_PROPERTIES">
                     <AdminMessPage />

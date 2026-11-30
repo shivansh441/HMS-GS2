@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     ID_DOCUMENT_STORAGE_DIR: str = str(
         Path(__file__).resolve().parents[2] / "private_data" / "id_documents"
     )
+    PROPERTY_IMAGE_STORAGE_DIR: str = str(
+        Path(__file__).resolve().parents[2] / "public_data" / "property_images"
+    )
     
     # CORS: Allow-list of admin-panel and public-website origins only
     CORS_ORIGINS: list[str] = [

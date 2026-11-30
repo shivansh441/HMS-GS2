@@ -53,6 +53,7 @@ class SharingType(str, Enum):
     SINGLE = "SINGLE"
     DOUBLE = "DOUBLE"
     TRIPLE = "TRIPLE"
+    QUAD = "QUAD"
     DORMITORY = "DORMITORY"
 
 

@@ -44,6 +44,7 @@ class Property(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
     code: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="ACTIVE", nullable=False)
     type: Mapped[str] = mapped_column(String(32), default="HOTEL", nullable=False)
@@ -75,6 +76,9 @@ class Property(Base):
     )
     mess_facilities: Mapped[list["MessFacility"]] = relationship(
         "MessFacility", back_populates="property", cascade="all, delete-orphan"
+    )
+    images: Mapped[list["PropertyImage"]] = relationship(
+        "PropertyImage", back_populates="property", cascade="all, delete-orphan"
     )
 
 class User(Base):
@@ -488,6 +492,35 @@ class PropertyFeeConfig(Base):
     property: Mapped["Property"] = relationship("Property", back_populates="fee_configs")
 
 
+class PropertyImage(Base):
+    __tablename__ = "property_images"
+    __table_args__ = (
+        CheckConstraint(
+            "image_scope IN ('PROPERTY', 'ROOM_TYPE', 'ROOM_CATEGORY')",
+            name="property_image_scope",
+        ),
+        CheckConstraint(
+            "(image_scope = 'PROPERTY' AND scope_value IS NULL) OR "
+            "(image_scope IN ('ROOM_TYPE', 'ROOM_CATEGORY') AND scope_value IS NOT NULL)",
+            name="property_image_scope_value",
+        ),
+        Index("ix_property_images_scope", "property_id", "image_scope", "scope_value"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    property_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("properties.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    image_scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    scope_value: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    storage_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    property: Mapped["Property"] = relationship("Property", back_populates="images")
+
+
 class MealCategory(str, enum.Enum):
     BREAKFAST = "BREAKFAST"
     LUNCH = "LUNCH"
@@ -504,6 +537,11 @@ class DietaryType(str, enum.Enum):
 class MessFacility(Base):
     __tablename__ = "mess_facilities"
     __table_args__ = (
+        Index(
+            "uq_mess_facilities_one_per_property",
+            "property_id",
+            unique=True,
+        ),
         Index(
             "uq_mess_facilities_one_default_per_property",
             "property_id",
@@ -525,6 +563,9 @@ class MessFacility(Base):
     property: Mapped["Property"] = relationship("Property", back_populates="mess_facilities")
     menu_schedules: Mapped[list["MessMenuSchedule"]] = relationship(
         "MessMenuSchedule", back_populates="mess", cascade="all, delete-orphan"
+    )
+    expenses: Mapped[list["MessExpense"]] = relationship(
+        "MessExpense", back_populates="mess", cascade="all, delete-orphan"
     )
 
 
@@ -585,9 +626,33 @@ class MessMenuSchedule(Base):
         ),
         nullable=False,
     )
+    meal_name_snapshot: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    dietary_type_snapshot: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    ingredients_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     mess: Mapped["MessFacility"] = relationship("MessFacility", back_populates="menu_schedules")
     meal_item: Mapped["MealItem"] = relationship("MealItem")
+
+
+class MessExpense(Base):
+    __tablename__ = "mess_expenses"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="mess_expense_positive_amount"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    mess_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("mess_facilities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    expense_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    description: Mapped[str] = mapped_column(String(255), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    mess: Mapped["MessFacility"] = relationship("MessFacility", back_populates="expenses")
 
 
 class ReservationStatus(str, enum.Enum):

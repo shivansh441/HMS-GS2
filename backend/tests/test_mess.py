@@ -30,11 +30,23 @@ def _create_mess_enabled_hostel(client: TestClient, headers: dict[str, str]) -> 
             "pincode": "10000",
             "contactPhone": "1234567890",
             "timezone": "Asia/Kolkata",
-            "hasMessFacility": True,
         },
     )
     assert response.status_code == 201, response.text
-    return response.json()
+    prop = response.json()
+    fee_response = client.post(
+        f"/api/v1/properties/{prop['id']}/fee-configs",
+        headers=headers,
+        json={
+            "feeType": "MESS_FEE",
+            "name": "Monthly Mess",
+            "amount": "1250.00",
+            "isMandatory": True,
+            "isActive": True,
+        },
+    )
+    assert fee_response.status_code == 201, fee_response.text
+    return prop
 
 
 def test_mess_facility_default_meals_and_future_menu(client: TestClient, db_session):
@@ -46,9 +58,20 @@ def test_mess_facility_default_meals_and_future_menu(client: TestClient, db_sess
         params={"propertyId": prop["id"]},
     )
     assert facilities_response.status_code == 200, facilities_response.text
-    facilities = facilities_response.json()
-    assert len(facilities) == 1
-    assert facilities[0]["isDefault"] is True
+    assert facilities_response.json() == []
+    facility_response = client.post(
+        "/api/v1/mess/facilities",
+        headers=headers,
+        json={"propertyId": prop["id"], "name": "Main Mess"},
+    )
+    assert facility_response.status_code == 201, facility_response.text
+    facility = facility_response.json()
+    assert facility["isDefault"] is True
+    assert client.get(
+        "/api/v1/mess/facilities",
+        headers=headers,
+        params={"propertyId": prop["id"]},
+    ).json() == [facility]
     snake_case_facilities = client.get(
         "/api/v1/mess/facilities",
         headers=headers,
@@ -62,34 +85,13 @@ def test_mess_facility_default_meals_and_future_menu(client: TestClient, db_sess
         headers=headers,
         json={"propertyId": prop["id"], "name": "Annex Mess", "capacity": 40},
     )
-    assert second_facility_response.status_code == 201, second_facility_response.text
-    second_facility = second_facility_response.json()
-    assert second_facility["isDefault"] is False
-    make_default_response = client.put(
-        f"/api/v1/mess/facilities/{second_facility['id']}",
-        headers=headers,
-        json={"isDefault": True},
-    )
-    assert make_default_response.status_code == 200, make_default_response.text
-    assert make_default_response.json()["isDefault"] is True
+    assert second_facility_response.status_code == 409
     assert db_session.scalar(
         select(MessFacility).where(
             MessFacility.property_id == prop["id"],
             MessFacility.is_default.is_(True),
         )
-    ).id == second_facility["id"]
-    restore_default_response = client.put(
-        f"/api/v1/mess/facilities/{facilities[0]['id']}",
-        headers=headers,
-        json={"isDefault": True},
-    )
-    assert restore_default_response.status_code == 200, restore_default_response.text
-    assert db_session.scalar(
-        select(MessFacility).where(
-            MessFacility.property_id == prop["id"],
-            MessFacility.is_default.is_(True),
-        )
-    ).id == facilities[0]["id"]
+    ).id == facility["id"]
 
     meal_response = client.post(
         "/api/v1/mess/meals",
@@ -105,21 +107,21 @@ def test_mess_facility_default_meals_and_future_menu(client: TestClient, db_sess
     meal = meal_response.json()
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
     menu_response = client.post(
-        f"/api/v1/mess/{second_facility['id']}/menu",
+        f"/api/v1/mess/{facility['id']}/menu",
         headers=headers,
         json={"scheduledDate": tomorrow, "mealItemIds": [meal["id"]]},
     )
     assert menu_response.status_code == 200, menu_response.text
     assert menu_response.json()["items"][0]["mealItem"]["name"] == "Vegetable Poha"
     repeated_menu_response = client.post(
-        f"/api/v1/mess/{second_facility['id']}/menu",
+        f"/api/v1/mess/{facility['id']}/menu",
         headers=headers,
         json={"scheduledDate": tomorrow, "mealItemIds": [meal["id"]]},
     )
     assert repeated_menu_response.status_code == 200, repeated_menu_response.text
     assert len(repeated_menu_response.json()["items"]) == 1
     fetched_menu = client.get(
-        f"/api/v1/mess/{second_facility['id']}/menu",
+        f"/api/v1/mess/{facility['id']}/menu",
         headers=headers,
         params={"date": tomorrow},
     )
@@ -127,7 +129,7 @@ def test_mess_facility_default_meals_and_future_menu(client: TestClient, db_sess
     assert fetched_menu.json()["items"][0]["mealCategory"] == "BREAKFAST"
 
     past_menu_response = client.post(
-        f"/api/v1/mess/{second_facility['id']}/menu",
+        f"/api/v1/mess/{facility['id']}/menu",
         headers=headers,
         json={"scheduledDate": (date.today() - timedelta(days=1)).isoformat(), "mealItemIds": []},
     )
@@ -140,11 +142,116 @@ def test_mess_facility_default_meals_and_future_menu(client: TestClient, db_sess
     )
     assert update_meal_response.status_code == 200, update_meal_response.text
     assert update_meal_response.json()["dietaryType"] == "EGGETARIAN"
+    preserved_menu = client.get(
+        f"/api/v1/mess/{facility['id']}/menu",
+        headers=headers,
+        params={"date": tomorrow},
+    )
+    assert preserved_menu.status_code == 200
+    assert preserved_menu.json()["items"][0]["mealItem"]["name"] == "Vegetable Poha"
+    assert preserved_menu.json()["items"][0]["mealItem"]["dietaryType"] == "VEG"
     delete_scheduled_meal = client.delete(
         f"/api/v1/mess/meals/{meal['id']}",
         headers=headers,
     )
     assert delete_scheduled_meal.status_code == 409
+
+
+def test_mess_expenses_are_scoped_to_the_selected_month(client: TestClient, db_session):
+    headers = _admin_headers(db_session)
+    prop = _create_mess_enabled_hostel(client, headers)
+    facility_response = client.post(
+        "/api/v1/mess/facilities",
+        headers=headers,
+        json={"propertyId": prop["id"], "name": "Main Mess"},
+    )
+    assert facility_response.status_code == 201, facility_response.text
+    mess_id = facility_response.json()["id"]
+    current_month = date.today().strftime("%Y-%m")
+    previous_month = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    expense_date = f"{current_month}-05"
+
+    created = client.post(
+        f"/api/v1/mess/{mess_id}/expenses",
+        headers=headers,
+        params={"month": current_month},
+        json={
+            "expenseDate": expense_date,
+            "description": "Vegetables",
+            "amount": "250.50",
+        },
+    )
+    assert created.status_code == 201, created.text
+    expense = created.json()
+    assert expense["amount"] == "250.50"
+    assert len(
+        client.get(
+            f"/api/v1/mess/{mess_id}/expenses",
+            headers=headers,
+            params={"month": current_month},
+        ).json()
+    ) == 1
+    assert client.get(
+        f"/api/v1/mess/{mess_id}/expenses",
+        headers=headers,
+        params={"month": previous_month},
+    ).json() == []
+
+    updated = client.put(
+        f"/api/v1/mess/{mess_id}/expenses/{expense['id']}",
+        headers=headers,
+        params={"month": current_month},
+        json={
+            "expenseDate": expense_date,
+            "description": "Vegetables and groceries",
+            "amount": "300.00",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["description"] == "Vegetables and groceries"
+    assert updated.json()["amount"] == "300.00"
+    invalid_month_update = client.put(
+        f"/api/v1/mess/{mess_id}/expenses/{expense['id']}",
+        headers=headers,
+        params={"month": previous_month},
+        json={
+            "expenseDate": f"{previous_month}-05",
+            "description": "Wrong month",
+            "amount": "10.00",
+        },
+    )
+    assert invalid_month_update.status_code == 404
+
+
+def test_mess_requires_active_mess_fee(client: TestClient, db_session):
+    headers = _admin_headers(db_session)
+    prop = _create_mess_enabled_hostel(client, headers)
+    property_summary = client.get("/api/v1/admin/properties", headers=headers)
+    assert property_summary.status_code == 200
+    assert next(item for item in property_summary.json() if item["id"] == prop["id"])["hasMessFee"] is True
+    fee_update = client.post(
+        f"/api/v1/properties/{prop['id']}/fee-configs",
+        headers=headers,
+        json={
+            "feeType": "MESS_FEE",
+            "name": "Monthly Mess",
+            "amount": "1250.00",
+            "isMandatory": True,
+            "isActive": False,
+        },
+    )
+    assert fee_update.status_code == 201, fee_update.text
+    property_summary = client.get("/api/v1/admin/properties", headers=headers)
+    assert next(item for item in property_summary.json() if item["id"] == prop["id"])["hasMessFee"] is False
+    facilities = client.get("/api/v1/mess/facilities", headers=headers)
+    assert facilities.status_code == 200
+    assert all(facility["propertyId"] != prop["id"] for facility in facilities.json())
+    create_response = client.post(
+        "/api/v1/mess/facilities",
+        headers=headers,
+        json={"propertyId": prop["id"], "name": "Main Mess"},
+    )
+    assert create_response.status_code == 404
 
 
 def test_mess_menu_rejects_non_admin_and_non_mess_property(client: TestClient, db_session):

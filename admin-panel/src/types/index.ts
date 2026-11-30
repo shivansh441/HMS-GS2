@@ -28,9 +28,11 @@ export interface Property {
   id: string;
   code: string;
   name: string;
+  description: string;
   timezone: string;
   status: string;
   hasMessFacility: boolean;
+  hasMessFee: boolean;
   type: string;
   currency: string;
   floors: number;

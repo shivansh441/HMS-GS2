@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.core.permissions import Role
 
@@ -27,9 +27,15 @@ class CustomerRegisterRequest(BaseModel):
     lastName: str
     dateOfBirth: date
     phone: str | None = None
-    idDocumentType: GovernmentIdType
-    idDocumentNumber: str = Field(..., min_length=2, max_length=128)
+    idDocumentType: GovernmentIdType | None = None
+    idDocumentNumber: str | None = Field(default=None, min_length=2, max_length=128)
     consent: Literal[True] = Field(description="Terms of service and privacy consent")
+
+    @model_validator(mode="after")
+    def validate_government_id(self) -> "CustomerRegisterRequest":
+        if (self.idDocumentType is None) != (self.idDocumentNumber is None):
+            raise ValueError("Government ID type and number must be provided together")
+        return self
 
     @field_validator("dateOfBirth")
     @classmethod

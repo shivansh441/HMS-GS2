@@ -6,3 +6,51 @@
     color: #1c1917;
   }
 }
+
+.home-hero__ambient {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.home-hero__glow {
+  position: absolute;
+  width: min(42vw, 36rem);
+  aspect-ratio: 1;
+  border-radius: 9999px;
+  filter: blur(80px);
+  opacity: 0.26;
+  will-change: transform;
+}
+
+.home-hero__glow--warm {
+  top: -34%;
+  left: -12%;
+  background: #f5d89a;
+  animation: home-glow-drift 18s ease-in-out infinite alternate;
+}
+
+.home-hero__glow--cool {
+  right: -14%;
+  bottom: -48%;
+  background: #cbd9e5;
+  opacity: 0.22;
+  animation: home-glow-drift 22s ease-in-out -8s infinite alternate-reverse;
+}
+
+@keyframes home-glow-drift {
+  from {
+    transform: translate3d(0, 0, 0) scale(0.94);
+  }
+
+  to {
+    transform: translate3d(5%, 8%, 0) scale(1.08);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-hero__glow {
+    animation: none;
+  }
+}

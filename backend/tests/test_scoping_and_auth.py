@@ -86,6 +86,26 @@ def test_customer_registration_and_login_flow(client: TestClient, db_session):
     assert login_res.status_code == 200
     assert "accessToken" in login_res.json()
 
+def test_customer_registration_without_government_id(client: TestClient, db_session):
+    email = "guest.without.id@havenstays.com"
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "password": "StrongPassword123!@",
+            "firstName": "Guest",
+            "lastName": "Without ID",
+            "dateOfBirth": "1990-01-01",
+            "consent": True,
+        },
+    )
+
+    assert response.status_code == 202
+    registered_user = db_session.scalar(select(User).where(User.email == email))
+    assert registered_user is not None
+    assert registered_user.id_document_type is None
+    assert registered_user.id_document_number_encrypted is None
+
 def test_customer_token_rejected_on_admin_routes(client: TestClient):
     """Audience separation test: customer token must be rejected on /admin/* routes"""
     login_res = client.post("/api/v1/auth/login", json={

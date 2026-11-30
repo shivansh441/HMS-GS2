@@ -2904,6 +2904,11 @@
             "type": "string",
             "title": "Lastname"
           },
+          "dateOfBirth": {
+            "type": "string",
+            "format": "date",
+            "title": "Dateofbirth"
+          },
           "phone": {
             "anyOf": [
               {
@@ -2916,24 +2921,38 @@
             "title": "Phone"
           },
           "idDocumentType": {
-            "type": "string",
-            "enum": [
-              "AADHAAR",
-              "PAN",
-              "VOTER_ID",
-              "PASSPORT",
-              "DRIVING_LICENSE",
-              "OTHER_GOVERNMENT_ID",
-              "NATIONAL_ID",
-              "DRIVERS_LICENSE",
-              "OTHER"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "AADHAAR",
+                  "PAN",
+                  "VOTER_ID",
+                  "PASSPORT",
+                  "DRIVING_LICENSE",
+                  "OTHER_GOVERNMENT_ID",
+                  "NATIONAL_ID",
+                  "DRIVERS_LICENSE",
+                  "OTHER"
+                ]
+              },
+              {
+                "type": "null"
+              }
             ],
             "title": "Iddocumenttype"
           },
           "idDocumentNumber": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 2,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Iddocumentnumber"
           },
           "consent": {
@@ -2949,8 +2968,7 @@
           "password",
           "firstName",
           "lastName",
-          "idDocumentType",
-          "idDocumentNumber",
+          "dateOfBirth",
           "consent"
         ],
         "title": "CustomerRegisterRequest"

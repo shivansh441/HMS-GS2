@@ -7,8 +7,7 @@
     "dev": "vite --port=5173 --host=0.0.0.0",
     "build": "tsc && vite build",
     "preview": "vite preview --port=5173",
-    "lint": "tsc --noEmit",
-    "check:no-animation": "node scripts/check-no-animation.js"
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

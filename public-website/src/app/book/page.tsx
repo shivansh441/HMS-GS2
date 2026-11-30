@@ -74,6 +74,7 @@ export default function BookingPage() {
   const [checkIn, setCheckIn] = useState('');
   const [checkOut, setCheckOut] = useState('');
   const [category, setCategory] = useState('CLASSIC');
+  const [sharingType, setSharingType] = useState('');
   const [adults, setAdults] = useState(1);
   const [children, setChildren] = useState(0);
   const [firstName, setFirstName] = useState('');
@@ -101,10 +102,14 @@ export default function BookingPage() {
     const preferredCheckIn = searchParams.get('checkIn');
     const preferredCheckOut = searchParams.get('checkOut');
     const preferredCategory = searchParams.get('category');
+    const preferredSharingType = searchParams.get('sharingType');
     if (preferredCheckIn) setCheckIn(preferredCheckIn);
     if (preferredCheckOut) setCheckOut(preferredCheckOut);
     if (['CLASSIC', 'DELUXE', 'EXECUTIVE', 'DORMITORY'].includes(preferredCategory || '')) {
       setCategory(preferredCategory || 'CLASSIC');
+    }
+    if (['SINGLE', 'DOUBLE', 'TRIPLE', 'QUAD', 'DORMITORY'].includes(preferredSharingType || '')) {
+      setSharingType(preferredSharingType || '');
     }
     customerApiClient.get<PublicProperty[]>('/public/properties')
       .then(({ data }) => {
@@ -156,11 +161,15 @@ export default function BookingPage() {
 
   const selectedProperty = properties.find((property) => property.id === propertyId);
   const minimumDate = new Date().toISOString().slice(0, 10);
-  const stayType = category === 'DORMITORY' ||
-    ['HOSTEL_BOYS', 'HOSTEL_GIRLS', 'HOSTEL_COED', 'CO_LIVING'].includes(selectedProperty?.type || '')
-    ? 'BED'
-    : 'ROOM';
+  const isBedProperty = ['HOSTEL_BOYS', 'HOSTEL_GIRLS', 'HOSTEL_COED', 'CO_LIVING'].includes(selectedProperty?.type || '');
+  const stayType = isBedProperty ? 'BED' : 'ROOM';
   const requiredAdditionalOccupants = Math.max(0, adults + children - 1);
+
+  useEffect(() => {
+    if (!selectedProperty) return;
+    if (!isBedProperty && category === 'DORMITORY') setCategory('CLASSIC');
+    if (!isBedProperty && sharingType) setSharingType('');
+  }, [category, isBedProperty, selectedProperty, sharingType]);
 
   useEffect(() => {
     if (stayType === 'BED') setSelectedOccupantProfileIds([]);
@@ -220,6 +229,7 @@ export default function BookingPage() {
         email: email.trim() || null,
         requestedCategory: category,
         requestedType: stayType,
+        requestedSharingType: stayType === 'BED' ? sharingType || null : null,
         requestedQuantity: stayType === 'BED' ? adults + children : 1,
         numberOfAdults: adults,
         numberOfChildren: children,
@@ -345,8 +355,14 @@ export default function BookingPage() {
                 <select value={category} onChange={(event) => setCategory(event.target.value)} className={inputClass}>
                   <option value="CLASSIC">Classic</option>
                   <option value="DELUXE">Deluxe</option>
-                  <option value="DORMITORY">Dormitory</option>
+                  <option value="EXECUTIVE">Executive</option>
+                  {isBedProperty && <option value="DORMITORY">Dormitory</option>}
                 </select>
+                {isBedProperty && sharingType && (
+                  <span className="block text-xs font-normal text-amber-900">
+                    Preferred sharing: {sharingType.toLowerCase()}
+                  </span>
+                )}
               </label>
               <div className="grid grid-cols-2 gap-3">
                 <label className="space-y-1.5 text-sm font-semibold text-slate-700">

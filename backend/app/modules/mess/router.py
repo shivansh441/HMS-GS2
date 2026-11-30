@@ -1,3 +1,4 @@
+import calendar
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query
@@ -8,10 +9,13 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError
 from app.core.permissions import Role
 from app.db.models import (
+    DietaryType,
     MealItem,
+    MessExpense,
     MessFacility,
     MessMenuSchedule,
     Property,
+    PropertyFeeConfig,
     User,
 )
 from app.db.session import get_db
@@ -23,6 +27,8 @@ from app.modules.mess.schemas import (
     MenuItemResponse,
     MenuScheduleRequest,
     MenuScheduleResponse,
+    MessExpenseRequest,
+    MessExpenseResponse,
     MessFacilityCreateRequest,
     MessFacilityResponse,
     MessFacilityUpdateRequest,
@@ -64,6 +70,41 @@ def _get_facility(
     if not facility or facility.property_id not in property_scope:
         raise NotFoundError("Mess facility not found")
     return facility
+
+
+def _require_mess_fee(db: Session, property_id: str) -> None:
+    enabled = db.scalar(
+        select(PropertyFeeConfig.id).where(
+            PropertyFeeConfig.property_id == property_id,
+            PropertyFeeConfig.fee_type == "MESS_FEE",
+            PropertyFeeConfig.is_active.is_(True),
+        )
+    )
+    if not enabled:
+        raise NotFoundError("Mess management is not enabled for this property")
+
+
+def _month_range(month: str) -> tuple[date, date]:
+    if len(month) != 7 or month[4] != "-" or not month[:4].isdigit() or not month[5:].isdigit():
+        raise BadRequestError("Month must use YYYY-MM format")
+    try:
+        first_day = date.fromisoformat(f"{month}-01")
+    except ValueError as error:
+        raise BadRequestError("Month must use YYYY-MM format") from error
+    last_day = date(first_day.year, first_day.month, calendar.monthrange(first_day.year, first_day.month)[1])
+    return first_day, last_day
+
+
+def _expense_response(expense: MessExpense) -> MessExpenseResponse:
+    return MessExpenseResponse(
+        id=expense.id,
+        messId=expense.mess_id,
+        expenseDate=expense.expense_date,
+        description=expense.description,
+        amount=expense.amount,
+        createdAt=expense.created_at,
+        updatedAt=expense.updated_at,
+    )
 
 
 def _facility_response(facility: MessFacility) -> MessFacilityResponse:
@@ -117,6 +158,15 @@ def list_mess_facilities(
             Property.is_deleted.is_(False),
             Property.type.in_(HOSTEL_TYPES),
         )
+        .where(
+            select(PropertyFeeConfig.id)
+            .where(
+                PropertyFeeConfig.property_id == Property.id,
+                PropertyFeeConfig.fee_type == "MESS_FEE",
+                PropertyFeeConfig.is_active.is_(True),
+            )
+            .exists()
+        )
         .order_by(Property.name, MessFacility.is_default.desc(), MessFacility.name)
         .join(Property, Property.id == MessFacility.property_id)
     ).all()
@@ -132,24 +182,23 @@ def create_mess_facility(
 ):
     _require_admin(actor)
     prop = _scoped_property(db, payload.property_id, property_scope)
-    if not prop.has_mess_facility or prop.type not in HOSTEL_TYPES:
-        raise BadRequestError("Enable mess management on a hostel property first")
+    if prop.type not in HOSTEL_TYPES:
+        raise BadRequestError("Mess management is only available for hostel properties")
+    _require_mess_fee(db, prop.id)
 
     db.scalar(select(Property).where(Property.id == prop.id).with_for_update())
-    existing = db.scalars(
+    existing = db.scalar(
         select(MessFacility).where(MessFacility.property_id == prop.id)
-    ).all()
-    has_default = any(item.is_default for item in existing)
+    )
+    if existing:
+        raise ConflictError("This property already has a mess", code="MESS_ALREADY_EXISTS")
     facility = MessFacility(
         property_id=prop.id,
         name=payload.name,
         capacity=payload.capacity,
-        is_default=payload.is_default or not has_default,
+        is_default=True,
     )
     try:
-        if facility.is_default:
-            for current in existing:
-                current.is_default = False
         db.add(facility)
         db.flush()
     except IntegrityError as error:
@@ -176,22 +225,9 @@ def update_mess_facility(
         facility.name = changes["name"]
     if "capacity" in changes:
         facility.capacity = changes["capacity"]
-    if changes.get("is_default") is True:
-        db.scalar(select(Property).where(Property.id == facility.property_id).with_for_update())
-        siblings = db.scalars(
-            select(MessFacility).where(
-                MessFacility.property_id == facility.property_id,
-                MessFacility.id != facility.id,
-                MessFacility.is_default.is_(True),
-            )
-        ).all()
-        for sibling in siblings:
-            sibling.is_default = False
-        if siblings:
-            db.flush()
-        facility.is_default = True
-    elif changes.get("is_default") is False and facility.is_default:
-        raise ConflictError("A property with mess management must keep one default facility")
+    if "is_default" in changes and changes["is_default"] is not True:
+        raise ConflictError("A property can only have one default mess")
+    facility.is_default = True
     try:
         db.flush()
     except IntegrityError as error:
@@ -211,20 +247,14 @@ def delete_mess_facility(
 ):
     _require_admin(actor)
     facility = _get_facility(db, mess_id, property_scope)
-    siblings = db.scalars(
-        select(MessFacility)
-        .where(
-            MessFacility.property_id == facility.property_id,
-            MessFacility.id != facility.id,
+    if db.scalar(
+        select(PropertyFeeConfig.id).where(
+            PropertyFeeConfig.property_id == facility.property_id,
+            PropertyFeeConfig.fee_type == "MESS_FEE",
+            PropertyFeeConfig.is_active.is_(True),
         )
-        .order_by(MessFacility.id)
-    ).all()
-    if facility.is_default and not siblings and facility.property.has_mess_facility:
-        raise ConflictError("Create another mess facility or disable mess management before deleting the default")
-    if facility.is_default and siblings:
-        facility.is_default = False
-        db.flush()
-        siblings[0].is_default = True
+    ):
+        raise ConflictError("Disable the property's Mess Fee before deleting its mess")
     db.delete(facility)
     db.commit()
     return None
@@ -317,7 +347,8 @@ def get_menu(
     property_scope: set[str] = Depends(get_property_scope),
 ):
     _require_admin(actor)
-    _get_facility(db, mess_id, property_scope)
+    facility = _get_facility(db, mess_id, property_scope)
+    _require_mess_fee(db, facility.property_id)
     schedules = db.scalars(
         select(MessMenuSchedule)
         .options(joinedload(MessMenuSchedule.meal_item))
@@ -335,7 +366,22 @@ def get_menu(
             MenuItemResponse(
                 id=schedule.id,
                 mealCategory=schedule.meal_category,
-                mealItem=_meal_response(schedule.meal_item),
+                mealItem=MealItemResponse(
+                    id=schedule.meal_item.id,
+                    name=schedule.meal_name_snapshot or schedule.meal_item.name,
+                    category=schedule.meal_category,
+                    dietaryType=(
+                        DietaryType(schedule.dietary_type_snapshot)
+                        if schedule.dietary_type_snapshot
+                        else schedule.meal_item.dietary_type
+                    ),
+                    ingredients=(
+                        schedule.ingredients_snapshot
+                        if schedule.meal_name_snapshot is not None
+                        else schedule.meal_item.ingredients
+                    ),
+                    createdAt=schedule.meal_item.created_at,
+                ),
             )
             for schedule in schedules
         ],
@@ -351,7 +397,8 @@ def save_menu(
     property_scope: set[str] = Depends(get_property_scope),
 ):
     _require_admin(actor)
-    _get_facility(db, mess_id, property_scope)
+    facility = _get_facility(db, mess_id, property_scope)
+    _require_mess_fee(db, facility.property_id)
     if payload.scheduled_date <= date.today():
         raise BadRequestError("Menus can only be scheduled or edited for future dates")
     if len(payload.meal_item_ids) != len(set(payload.meal_item_ids)):
@@ -374,13 +421,22 @@ def save_menu(
         if schedule.meal_item_id not in desired_ids:
             db.delete(schedule)
     for meal in meals:
-        if meal.id not in existing_by_meal_id:
+        existing_schedule = existing_by_meal_id.get(meal.id)
+        if existing_schedule:
+            existing_schedule.meal_category = meal.category
+            existing_schedule.meal_name_snapshot = meal.name
+            existing_schedule.dietary_type_snapshot = meal.dietary_type.value
+            existing_schedule.ingredients_snapshot = meal.ingredients
+        else:
             db.add(
                 MessMenuSchedule(
                     mess_id=mess_id,
                     meal_item_id=meal.id,
                     scheduled_date=payload.scheduled_date,
                     meal_category=meal.category,
+                    meal_name_snapshot=meal.name,
+                    dietary_type_snapshot=meal.dietary_type.value,
+                    ingredients_snapshot=meal.ingredients,
                 )
             )
     db.commit()
@@ -391,3 +447,95 @@ def save_menu(
         db=db,
         property_scope=property_scope,
     )
+
+
+@mess_router.get("/{mess_id}/expenses", response_model=list[MessExpenseResponse])
+def list_mess_expenses(
+    mess_id: int,
+    month: str = Query(min_length=7, max_length=7),
+    actor: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
+    property_scope: set[str] = Depends(get_property_scope),
+):
+    _require_admin(actor)
+    facility = _get_facility(db, mess_id, property_scope)
+    _require_mess_fee(db, facility.property_id)
+    first_day, last_day = _month_range(month)
+    expenses = db.scalars(
+        select(MessExpense)
+        .where(
+            MessExpense.mess_id == mess_id,
+            MessExpense.expense_date >= first_day,
+            MessExpense.expense_date <= last_day,
+        )
+        .order_by(MessExpense.expense_date.desc(), MessExpense.id.desc())
+    ).all()
+    return [_expense_response(expense) for expense in expenses]
+
+
+@mess_router.post(
+    "/{mess_id}/expenses",
+    response_model=MessExpenseResponse,
+    status_code=201,
+)
+def create_mess_expense(
+    mess_id: int,
+    payload: MessExpenseRequest,
+    month: str = Query(min_length=7, max_length=7),
+    actor: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
+    property_scope: set[str] = Depends(get_property_scope),
+):
+    _require_admin(actor)
+    facility = _get_facility(db, mess_id, property_scope)
+    _require_mess_fee(db, facility.property_id)
+    first_day, last_day = _month_range(month)
+    if not first_day <= payload.expense_date <= last_day:
+        raise BadRequestError("Expense date must be within the selected month")
+    expense = MessExpense(
+        mess_id=mess_id,
+        expense_date=payload.expense_date,
+        description=payload.description,
+        amount=payload.amount,
+    )
+    db.add(expense)
+    db.commit()
+    db.refresh(expense)
+    return _expense_response(expense)
+
+
+@mess_router.put(
+    "/{mess_id}/expenses/{expense_id}",
+    response_model=MessExpenseResponse,
+)
+def update_mess_expense(
+    mess_id: int,
+    expense_id: int,
+    payload: MessExpenseRequest,
+    month: str = Query(min_length=7, max_length=7),
+    actor: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
+    property_scope: set[str] = Depends(get_property_scope),
+):
+    _require_admin(actor)
+    facility = _get_facility(db, mess_id, property_scope)
+    _require_mess_fee(db, facility.property_id)
+    first_day, last_day = _month_range(month)
+    if not first_day <= payload.expense_date <= last_day:
+        raise BadRequestError("Expense date must be within the selected month")
+    expense = db.scalar(
+        select(MessExpense).where(
+            MessExpense.id == expense_id,
+            MessExpense.mess_id == mess_id,
+            MessExpense.expense_date >= first_day,
+            MessExpense.expense_date <= last_day,
+        )
+    )
+    if not expense:
+        raise NotFoundError("Mess expense not found in the selected month")
+    expense.expense_date = payload.expense_date
+    expense.description = payload.description
+    expense.amount = payload.amount
+    db.commit()
+    db.refresh(expense)
+    return _expense_response(expense)

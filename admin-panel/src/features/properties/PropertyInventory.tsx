@@ -389,12 +389,12 @@ export const PropertyInventory: React.FC = () => {
       capacity: isHostel
         ? form.sharingType === 'DORMITORY'
           ? form.bedsPerRoom
-          : ({ SINGLE: 1, DOUBLE: 2, TRIPLE: 3 }[form.sharingType] || form.bedsPerRoom)
+          : ({ SINGLE: 1, DOUBLE: 2, TRIPLE: 3, QUAD: 4 }[form.sharingType] || form.bedsPerRoom)
         : form.capacity,
       ...(isHostel ? {
         bedsPerRoom: form.sharingType === 'DORMITORY'
           ? form.bedsPerRoom
-          : ({ SINGLE: 1, DOUBLE: 2, TRIPLE: 3 }[form.sharingType] || form.bedsPerRoom),
+          : ({ SINGLE: 1, DOUBLE: 2, TRIPLE: 3, QUAD: 4 }[form.sharingType] || form.bedsPerRoom),
         sharingType: form.sharingType,
         baseRateMonthly: form.baseRateMonthly,
       } : {}),
@@ -1000,6 +1000,7 @@ export const PropertyInventory: React.FC = () => {
                   <option value="SINGLE">Single sharing</option>
                   <option value="DOUBLE">Double sharing</option>
                   <option value="TRIPLE">Triple sharing</option>
+                  <option value="QUAD">Quad sharing</option>
                   <option value="DORMITORY">Dormitory</option>
                 </select>
               </label>
@@ -1012,7 +1013,7 @@ export const PropertyInventory: React.FC = () => {
                 <div className="space-y-1 text-xs font-semibold">
                   <span>Beds in room</span>
                   <p className={`${inputClass} text-slate-500`}>
-                    {form.sharingType === 'SINGLE' ? 1 : form.sharingType === 'DOUBLE' ? 2 : 3}
+                    {form.sharingType === 'SINGLE' ? 1 : form.sharingType === 'DOUBLE' ? 2 : form.sharingType === 'TRIPLE' ? 3 : 4}
                   </p>
                 </div>
               )}

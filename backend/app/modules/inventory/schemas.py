@@ -22,6 +22,7 @@ class InventoryRequest(BaseModel):
 
 class PropertyCreateRequest(InventoryRequest):
     name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default="", max_length=2000)
     type: PropertyType = PropertyType.HOTEL
     floors: int = Field(default=1, ge=0, le=100)
     address: str = Field(min_length=1, max_length=255)
@@ -249,24 +250,42 @@ class UtilityMeterReadingRequest(InventoryRequest):
     current_reading: Decimal = Field(alias="currentReading", ge=0, max_digits=12, decimal_places=3)
 
 
+class PropertyImageResponse(BaseModel):
+    id: str
+    scope: Literal["PROPERTY", "ROOM_TYPE", "ROOM_CATEGORY"]
+    scope_value: str | None = Field(default=None, alias="scopeValue")
+    image_url: str = Field(alias="imageUrl")
+    content_type: str = Field(alias="contentType")
+    file_name: str = Field(alias="fileName")
+    created_at: datetime = Field(alias="createdAt")
+
+
 class PublicPropertyResponse(BaseModel):
     id: str
     code: str
     name: str
+    description: str = ""
     type: str
+    address: str = ""
     city: str
     state: str
+    pincode: str = ""
+    contact_phone: str = Field(default="", alias="contactPhone")
+    contact_email: str | None = Field(default=None, alias="contactEmail")
     currency: str
     facilities: list[str] = Field(default_factory=list)
+    images: list[PropertyImageResponse] = Field(default_factory=list)
 
 
 class PropertyItemResponse(BaseModel):
     id: str
     code: str
     name: str
+    description: str = ""
     type: str
     status: str
     has_mess_facility: bool = Field(alias="hasMessFacility")
+    has_mess_fee: bool = Field(alias="hasMessFee")
     timezone: str
     currency: str
     floors: int
@@ -456,3 +475,4 @@ class PublicUnitResponse(BaseModel):
     recurring_monthly_rate: Decimal | None = Field(alias="recurringMonthlyRate")
     features: list[str]
     status: Literal["AVAILABLE"]
+    images: list[PropertyImageResponse] = Field(default_factory=list)
